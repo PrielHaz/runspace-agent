@@ -42,6 +42,7 @@ class _FakeClaudeCodeOptions:
     extra_args: dict = dataclasses.field(default_factory=dict)
     user: str | None = None
     include_partial_messages: bool = False
+    debug_stderr: object = None
 
 
 def test_claude_code_agent_satisfies_protocol() -> None:
@@ -240,3 +241,117 @@ def test_disallowed_tools_list_is_complete() -> None:
         "Monitor",
     }
     assert set(DEFAULT_DISALLOWED_TOOLS) == expected
+
+
+# ---------------------------------------------------------------------------
+# stderr capture / error surfacing
+# ---------------------------------------------------------------------------
+from runspace_agent.agents.claude_code.stderr_capture import StderrTail  # noqa: E402
+
+
+def test_stderr_capture_wired_into_options(tmp_path) -> None:
+    """When a capture is provided, debug-to-stderr + debug_stderr are set."""
+    agent = ClaudeCodeAgent(options=_FakeClaudeCodeOptions())
+    workspace = Workspace(
+        editable_dir=tmp_path / "editable",
+        context_dir=tmp_path / "context",
+        prompt="test",
+        skills_dir=None,
+        cwd=tmp_path,
+    )
+    capture = StderrTail()
+
+    effective = agent._build_effective_options(_FakeClaudeCodeOptions, workspace, capture)
+
+    assert "debug-to-stderr" in effective.extra_args
+    assert effective.debug_stderr is capture
+
+
+def test_stderr_capture_preserves_user_extra_args(tmp_path) -> None:
+    """User-provided extra_args are kept alongside the injected debug flag."""
+    opts = _FakeClaudeCodeOptions(extra_args={"some-flag": "value"})
+    agent = ClaudeCodeAgent(options=opts)
+    workspace = Workspace(
+        editable_dir=tmp_path / "editable",
+        context_dir=tmp_path / "context",
+        prompt="test",
+        skills_dir=None,
+        cwd=tmp_path,
+    )
+
+    effective = agent._build_effective_options(_FakeClaudeCodeOptions, workspace, StderrTail())
+
+    assert effective.extra_args["some-flag"] == "value"
+    assert "debug-to-stderr" in effective.extra_args
+
+
+def test_stderr_tail_bounded_and_ordered() -> None:
+    """StderrTail keeps the trailing lines in order, dropping the oldest."""
+    tail = StderrTail(max_lines=3)
+    for i in range(10):
+        tail.write(f"line {i}\n")
+    assert tail.tail() == "line 7\nline 8\nline 9"
+
+
+def test_stderr_tail_handles_partial_lines() -> None:
+    """Text written without a trailing newline is still captured."""
+    tail = StderrTail()
+    tail.write("partial ")
+    tail.write("message")
+    assert tail.tail() == "partial message"
+
+
+def test_stderr_tail_forwards_to_stream() -> None:
+    """Writes are forwarded to the wrapped stream (e.g. real stderr)."""
+    import io
+
+    sink = io.StringIO()
+    tail = StderrTail(forward=sink)
+    tail.write("hello\n")
+    assert sink.getvalue() == "hello\n"
+    assert tail.tail() == "hello"
+
+
+def test_format_agent_error_appends_stderr_tail() -> None:
+    """The real stderr tail is appended to the exception string."""
+    tail = StderrTail()
+    tail.write("FATAL: out of memory\nheap limit reached\n")
+    err = ClaudeCodeAgent._format_agent_error(RuntimeError("Command failed"), tail)
+    assert "RuntimeError: Command failed" in err
+    assert "out of memory" in err
+    assert "heap limit reached" in err
+
+
+def test_format_agent_error_skips_sdk_placeholder() -> None:
+    """The SDK's useless placeholder stderr is not appended."""
+    tail = StderrTail()
+    tail.write("Check stderr output for details")
+    err = ClaudeCodeAgent._format_agent_error(RuntimeError("boom"), tail)
+    assert err == "RuntimeError: boom"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_surfaces_error_on_crash(tmp_path) -> None:
+    """A crashing query loop yields a failed AgentResult with stderr tail."""
+    agent = ClaudeCodeAgent()
+    workspace = Workspace(
+        editable_dir=tmp_path / "editable",
+        context_dir=tmp_path / "context",
+        prompt="test",
+        skills_dir=None,
+        cwd=tmp_path,
+    )
+    capture = StderrTail()
+    capture.write("Error: Node heap OOM at 4096MB\n")
+
+    async def _boom(prompt, options):  # noqa: ANN001
+        raise RuntimeError("Command failed with exit code 1")
+        yield  # pragma: no cover - makes this an async generator
+
+    result = await agent._run_agent(
+        _boom, options=None, workspace=workspace, stderr_capture=capture
+    )
+
+    assert result.success is False
+    assert "Command failed with exit code 1" in result.error
+    assert "Node heap OOM" in result.error

@@ -2,6 +2,13 @@
 
 DEFAULT_MAX_TURNS: int = 300
 
+# When the agent process crashes, we surface the tail of its stderr in
+# ``AgentResult.error`` so API clients can diagnose without access to the
+# server's working directory.  The capture buffer is bounded by these limits
+# to keep memory predictable even when ``--debug-to-stderr`` is very chatty.
+STDERR_TAIL_MAX_LINES: int = 100
+STDERR_TAIL_MAX_CHARS: int = 16_000
+
 DEFAULT_ALLOWED_TOOLS: list[str] = [
     "Read",
     "Write",

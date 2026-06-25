@@ -450,6 +450,51 @@ runspace layer is Anthropic-specific.
 
 Sessions auto-cleanup after 8 hours of inactivity (configurable with `--session-ttl`).
 
+### Diagnosing failed sessions
+
+When a run fails, `GET /sessions/{id}` returns a `SessionDetail` with
+`status: "failed"` and an `error` field. The `error` field carries the agent
+process's **actual stderr tail** (not just a generic exit-code message), so you
+can diagnose crashes without access to the server host. For example, a Node
+out-of-memory crash in the Claude Code agent surfaces as:
+
+```jsonc
+{
+  "status": "failed",
+  "error": "ProcessError: Command failed with exit code 1 (exit code: 1)\n--- agent stderr (tail) ---\n<...the agent's last stderr lines...>"
+}
+```
+
+**Polling timeouts.** While the agent is starting up (and, in failure cases,
+while it is crashing), the server can take longer than usual to answer
+`GET /sessions/{id}`. Use a generous read timeout when polling — **at least
+30–60s** — so your client observes the final `failed` status and its `error`
+instead of giving up early. The `status` field also moves through
+`pending → running → completed`/`failed`, so you can poll status cheaply and
+only read the full detail once it is terminal.
+
+**Large context dirs (out-of-memory crashes).** A very large `context_dir`
+(hundreds of MB to ~1 GB) can OOM the Claude Code agent's Node runtime, which
+shows up as an exit-code-1 crash in `error`. If you hit this, raise the Node
+heap for the agent process by passing `NODE_OPTIONS` through the agent
+environment:
+
+```jsonc
+// POST /run
+{
+  "editable_dir": "...",
+  "context_dir": "...",
+  "prompt": "...",
+  "agent_settings": {
+    "env": { "NODE_OPTIONS": "--max-old-space-size=8192" }
+  }
+}
+```
+
+For the Python API, set the same variable via `ClaudeCodeOptions(env=...)`.
+Reducing the size of `context_dir` (e.g. pruning accumulated per-iteration
+materializations) is the more durable fix.
+
 ### Session Lifecycle
 
 Sessions are **single-use by design**. There is no recall or resume within the
